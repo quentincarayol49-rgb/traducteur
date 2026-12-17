@@ -40,6 +40,8 @@ button:focus-visible,select:focus-visible{outline:3px solid var(--acc);outline-o
 #liste div.on{background:#2b2516}
 #liste span{color:var(--acc);font:600 13px Inter;flex:none;padding-top:2px;width:44px}
 small{color:var(--mute);display:block;margin-top:14px}
+.case{display:flex;gap:12px;align-items:center;font-size:15px;margin:0 0 12px;min-height:44px;cursor:pointer}
+.case input{width:22px;height:22px;flex:none;accent-color:var(--acc)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -62,6 +64,7 @@ small{color:var(--mute);display:block;margin-top:14px}
     <option value="turbo">Max · ~1,7 Go</option>
   </select></div>
 </div>
+<label class="case"><input type="checkbox" id="stx"> Sous-titres présents dans la vidéo (le site les lit, détecte leur langue et les traduit)</label>
 <button class="go" id="go" disabled>Traduire la vidéo</button>
 <div id="suivi" hidden>
   <div class="ligne"><b id="etape"></b><b id="pct"></b></div>
@@ -132,6 +135,22 @@ const parasite = /amara\.org|sous-titr(age|es) (réalisés|par)|subtitles by/i;
 self.onmessage = async ({ data }) => {
   const { audio, q, src, tgt, tgtW } = data;
   try {
+    if (data.mode === 'texte') {
+      const { textes, srcN, N } = data;
+      await liberer();
+      postMessage({ t: 'etape', n: N, N, m: "Téléchargement de l'IA qui traduit" });
+      mt = await pipeline('translation', 'Xenova/nllb-200-distilled-600M', { dtype: 'q8', device: 'wasm', progress_callback: dl('IA traduction', 895e6) });
+      mtCle = 'nllb';
+      postMessage({ t: 'etape', n: N, N, m: 'Traduction directe', duree: textes.length, unite: 'phrases' });
+      for (let i = 0; i < textes.length; i += 4) {
+        const lot = textes.slice(i, i + 4);
+        const r = await mt(lot, { src_lang: srcN, tgt_lang: NLLB[tgtW] });
+        postMessage({ t: 'trad', items: lot.map((x, j) => ({ i: i + j, text: r[j]?.translation_text || x })), fait: i + lot.length });
+      }
+      await liberer();
+      postMessage({ t: 'fin' });
+      return;
+    }
     const lourd = ASR[q].lourd;
     const memeLangue = tgt === 'orig' || tgtW === src;
     // Léger : Whisper traduit vers l'anglais, puis opus-mt anglais -> cible
@@ -221,9 +240,10 @@ $('tgt').innerHTML = CIBLES.map(([c, w, n]) => `<option value="${c}" data-w="${w
 try {
   const r = JSON.parse(localStorage.getItem('lt-reglages') || '{}');
   for (const k of ['src', 'tgt', 'qual']) if (r[k] && [...$(k).options].some(o => o.value === r[k])) $(k).value = r[k];
+  $('stx').checked = !!r.stx;
 } catch (e) {}
-const sauver = () => { try { localStorage.setItem('lt-reglages', JSON.stringify({ src: $('src').value, tgt: $('tgt').value, qual: $('qual').value })); } catch (e) {} };
-for (const k of ['src', 'tgt', 'qual']) $(k).addEventListener('change', sauver);
+const sauver = () => { try { localStorage.setItem('lt-reglages', JSON.stringify({ src: $('src').value, tgt: $('tgt').value, qual: $('qual').value, stx: $('stx').checked })); } catch (e) {} };
+for (const k of ['src', 'tgt', 'qual', 'stx']) $(k).addEventListener('change', sauver);
 
 let fichierChoisi = null, piste = null, segments = [], worker = null, verrou = null;
 
@@ -335,7 +355,7 @@ function animer() {
   const f = S.affiche / S.duree;
   prog.style.width = f * 100 + '%';
   ePct.textContent = pctTxt(f);
-  eDetail.textContent = S.unite === 'phrases' ? `${Math.floor(S.affiche)} / ${S.duree} phrases traduites` : `${hms(S.affiche)} / ${hms(S.duree)} de vidéo écoutés`;
+  eDetail.textContent = S.unite === 'phrases' ? `${Math.floor(S.affiche)} / ${S.duree} phrases traduites` : `${hms(S.affiche)} / ${hms(S.duree)} de vidéo ${S.unite === 'image' ? 'lus' : 'écoutés'}`;
   eReste.textContent = S.rythme ? 'reste ~' + duree((S.duree - S.affiche) * S.rythme) : 'calcul du temps restant…';
   requestAnimationFrame(animer);
 }
@@ -351,16 +371,256 @@ function arreter(msg) {
   if (msg) { etat.textContent = msg; eEtape.textContent = 'Arrêté ❌'; prog.classList.remove('attente'); eReste.textContent = ''; }
 }
 
-go.addEventListener('click', async () => {
-  if (!fichierChoisi) return;
-  go.disabled = true; $('srt').disabled = true;
-  segments = []; liste.innerHTML = ''; etat.textContent = '';
+// ---------- Lecture des sous-titres incrustés ----------
+const LANGUES_TXT = {
+  eng: ['eng', 'eng_Latn', 'anglais'], fra: ['fra', 'fra_Latn', 'français'], spa: ['spa', 'spa_Latn', 'espagnol'], deu: ['deu', 'deu_Latn', 'allemand'],
+  ita: ['ita', 'ita_Latn', 'italien'], por: ['por', 'por_Latn', 'portugais'], nld: ['nld', 'nld_Latn', 'néerlandais'], pol: ['pol', 'pol_Latn', 'polonais'],
+  tur: ['tur', 'tur_Latn', 'turc'], ron: ['ron', 'ron_Latn', 'roumain'], ind: ['ind', 'ind_Latn', 'indonésien'], vie: ['vie', 'vie_Latn', 'vietnamien'],
+  rus: ['rus', 'rus_Cyrl', 'russe'], ukr: ['ukr', 'ukr_Cyrl', 'ukrainien'],
+  jpn: ['jpn', 'jpn_Jpan', 'japonais'], cmn: ['chi_sim', 'zho_Hans', 'chinois'], kor: ['kor', 'kor_Hang', 'coréen'], arb: ['ara', 'arb_Arab', 'arabe'],
+};
+const ECRITURES = [['eng', 'eng', 'latine'], ['rus', 'rus', 'cyrillique'], ['jpn', 'jpn', 'japonaise'], ['chi_sim', 'cmn', 'chinoise'], ['kor', 'kor', 'coréenne'], ['ara', 'arb', 'arabe']];
+const LATIN = ['eng', 'fra', 'spa', 'deu', 'ita', 'por', 'nld', 'pol', 'tur', 'ron', 'ind', 'vie'], CYRIL = ['rus', 'ukr'];
+const W2N = { fr: 'fra_Latn', en: 'eng_Latn', es: 'spa_Latn', de: 'deu_Latn', it: 'ita_Latn', nl: 'nld_Latn', ru: 'rus_Cyrl', ar: 'arb_Arab', zh: 'zho_Hans', ja: 'jpn_Jpan' };
+const ZONE = 0.34;
+const scan = document.createElement('video');
+scan.muted = true; scan.playsInline = true; scan.preload = 'auto';
+const petit = document.createElement('canvas'), pctx = petit.getContext('2d', { willReadFrequently: true });
+const grand = document.createElement('canvas'), gctx = grand.getContext('2d', { willReadFrequently: true });
+
+function allerA(t) {
+  return new Promise(ok => {
+    let fini = false;
+    const f = () => { if (!fini) { fini = true; scan.removeEventListener('seeked', f); ok(); } };
+    scan.addEventListener('seeked', f);
+    scan.currentTime = t;
+    setTimeout(f, 4000);
+  });
+}
+const estTexte = (r, g, b) => { const mx = Math.max(r, g, b), mn = Math.min(r, g, b); return (mn > 185 && mx - mn < 45) || (r > 190 && g > 170 && b < 120); };
+// Texte de sous-titre = pixel clair (blanc/jaune) situé près d'un contour sombre
+function masqueTexte(d, w, hh, rayon) {
+  const n = w * hh, clair = new Uint8Array(n), sombre = new Uint8Array(n);
+  for (let i = 0, j = 0; j < n; i += 4, j++) {
+    if (estTexte(d[i], d[i + 1], d[i + 2])) clair[j] = 1;
+    else if (d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11 < 70) sombre[j] = 1;
+  }
+  const tmp = new Uint8Array(n), pres = new Uint8Array(n);
+  for (let y = 0; y < hh; y++) { let c = 0; const o = y * w;
+    for (let x = -rayon; x < w; x++) { if (x + rayon < w) c += sombre[o + x + rayon]; if (x - rayon - 1 >= 0) c -= sombre[o + x - rayon - 1]; if (x >= 0) tmp[o + x] = c > 0 ? 1 : 0; } }
+  for (let x = 0; x < w; x++) { let c = 0;
+    for (let y = -rayon; y < hh; y++) { if (y + rayon < hh) c += tmp[(y + rayon) * w + x]; if (y - rayon - 1 >= 0) c -= tmp[(y - rayon - 1) * w + x]; if (y >= 0) pres[y * w + x] = c > 0 ? 1 : 0; } }
+  // Retire les grandes zones claires du décor (ciel, murs…) : un caractère est petit
+  const vu = new Uint8Array(n), pile = new Int32Array(n);
+  for (let s = 0; s < n; s++) {
+    if (!clair[s] || vu[s]) continue;
+    let haut = 0, x0 = w, x1 = 0, y0 = hh, y1 = 0, k = 0;
+    pile[haut++] = s; vu[s] = 1;
+    const comp = [];
+    while (haut) {
+      const p = pile[--haut]; comp.push(p);
+      const x = p % w, y = (p / w) | 0;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && clair[p - 1] && !vu[p - 1]) { vu[p - 1] = 1; pile[haut++] = p - 1; }
+      if (x < w - 1 && clair[p + 1] && !vu[p + 1]) { vu[p + 1] = 1; pile[haut++] = p + 1; }
+      if (y > 0 && clair[p - w] && !vu[p - w]) { vu[p - w] = 1; pile[haut++] = p - w; }
+      if (y < hh - 1 && clair[p + w] && !vu[p + w]) { vu[p + w] = 1; pile[haut++] = p + w; }
+    }
+    if (y1 - y0 > hh * 0.45 || x1 - x0 > w * 0.4) for (const p of comp) clair[p] = 0;
+  }
+  for (let j = 0; j < n; j++) clair[j] &= pres[j];
+  return clair;
+}
+function masque() {
+  const vw = scan.videoWidth, vh = scan.videoHeight, hz = Math.round(vh * ZONE);
+  petit.width = 160; petit.height = Math.max(20, Math.round(160 * hz / vw));
+  pctx.drawImage(scan, 0, vh - hz, vw, hz, 0, 0, petit.width, petit.height);
+  const m = masqueTexte(pctx.getImageData(0, 0, petit.width, petit.height).data, petit.width, petit.height, 1);
+  let n = 0;
+  for (let j = 0; j < m.length; j++) n += m[j];
+  return { m, cov: n / m.length };
+}
+function ecart(a, b) { let diff = 0, uni = 0; for (let i = 0; i < a.length; i++) if (a[i] || b[i]) { uni++; if (a[i] !== b[i]) diff++; } return uni ? diff / uni : 0; }
+function imageTexte() {
+  const vw = scan.videoWidth, vh = scan.videoHeight, hz = Math.round(vh * ZONE), w = Math.min(1280, Math.max(vw, 960));
+  grand.width = w; grand.height = Math.round(w * hz / vw);
+  gctx.drawImage(scan, 0, vh - hz, vw, hz, 0, 0, grand.width, grand.height);
+  const img = gctx.getImageData(0, 0, grand.width, grand.height), d = img.data;
+  const m = masqueTexte(d, grand.width, grand.height, Math.max(2, Math.round(grand.width / 320)));
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) { const v = m[j] ? 0 : 255; d[i] = d[i + 1] = d[i + 2] = v; }
+  gctx.putImageData(img, 0, 0);
+  return grand;
+}
+const nettoyer = s => s.replace(/\s+/g, ' ').replace(/^[^\p{L}\p{N}«"'(¿¡-]+/u, '').replace(/[^\p{L}\p{N}.!?…»"')]+$/u, '').trim();
+const norm = s => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+function proche(a, b) {
+  a = norm(a); b = norm(b);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const big = s => { const m = new Map(); for (let i = 0; i < s.length - 1; i++) { const k = s.slice(i, i + 2); m.set(k, (m.get(k) || 0) + 1); } return m; };
+  const A = big(a), B = big(b);
+  let inter = 0;
+  for (const [k, v] of A) inter += Math.min(v, B.get(k) || 0);
+  return 2 * inter / Math.max(1, a.length - 1 + b.length - 1) > 0.75;
+}
+async function lire(tess) { const { data } = await tess.recognize(imageTexte()); return { text: nettoyer(data.text || ''), conf: data.confidence || 0 }; }
+
+async function modeSousTitres(tgtOpt) {
+  scan.src = video.src;
+  await new Promise((ok, ko) => { if (scan.readyState >= 1) ok(); else { scan.onloadedmetadata = ok; scan.onerror = () => ko(new Error('vidéo illisible')); } });
+  const D = scan.duration;
+  etape(1, "Recherche des sous-titres à l'image", 4);
+  const ech = [];
+  for (let k = 0; k < 12; k++) {
+    await allerA(D * (0.05 + 0.9 * k / 11));
+    const cv = masque().cov;
+    if (cv > 0.004) ech.push({ t: scan.currentTime, cv });
+    prog.style.width = (k + 1) / 12 * 100 + '%'; ePct.textContent = pctTxt((k + 1) / 12);
+    eDetail.textContent = `Image ${k + 1} / 12 analysée`;
+  }
+  if (ech.length < 2) return false;
+  ech.sort((a, b) => b.cv - a.cv);
+  const tests = ech.slice(0, 5).map(e => e.t);
+
+  etape(2, "Détection de la langue des sous-titres", 4);
+  const T = (await import('https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.esm.min.js')).default;
+  let ecritureEnCours = '';
+  const tess = await T.createWorker('eng', 1, { logger: m => {
+    if (/traineddata/.test(m.status) && m.progress != null) { prog.style.width = m.progress * 100 + '%'; ePct.textContent = pctTxt(m.progress); eDetail.textContent = `Chargement de l'écriture ${ecritureEnCours}…`; }
+  } });
+  const regler = () => tess.setParameters({ tessedit_pageseg_mode: '3' });
+  let meilleur = null;
+  for (const [tl, code, nom] of ECRITURES) {
+    ecritureEnCours = nom;
+    await tess.reinitialize(tl); await regler();
+    eDetail.textContent = `Test de l'écriture ${nom}…`;
+    const confs = [], textes = [];
+    for (const t of tests) { await allerA(t); const r = await lire(tess); if (norm(r.text).length >= 3) { confs.push(r.conf); textes.push(r.text); } }
+    confs.sort((a, b) => b - a);
+    const meilleurs = confs.slice(0, 3);
+    const moy = meilleurs.length ? meilleurs.reduce((a, b) => a + b, 0) / meilleurs.length : 0;
+    if (!meilleur || moy > meilleur.moy) meilleur = { tl, code, nom, moy, textes };
+  }
+  if (meilleur.moy < 45) { await tess.terminate(); return false; }
+  let code = meilleur.code;
+  if (meilleur.tl === 'eng' || meilleur.tl === 'rus') {
+    try {
+      const { franc } = await import('https://cdn.jsdelivr.net/npm/franc-min@6.2.0/+esm');
+      const f = franc(meilleur.textes.join(' '), { minLength: 10 });
+      if ((meilleur.tl === 'eng' ? LATIN : CYRIL).includes(f)) code = f;
+    } catch (e) {}
+  }
+  const [tlFinal, srcN, nomLangue] = LANGUES_TXT[code];
+  ecritureEnCours = nomLangue; await tess.reinitialize(tlFinal); await regler();
+  const tgtN = W2N[tgtOpt.dataset.w];
+  const besoinTrad = tgtOpt.value !== 'orig' && tgtN !== srcN;
+  const N = besoinTrad ? 4 : 3;
+  etat.textContent = `Sous-titres détectés : ${nomLangue}.`;
+
+  etape(3, 'Lecture des sous-titres', N);
+  Object.assign(S, { mode: 'trad', unite: 'image', duree: D, reel: 0, affiche: 0, t0: performance.now(), tReel: performance.now(), rythme: 0 });
+  requestAnimationFrame(animer);
+  const PAS = 0.5;
+  let cour = null, prec = null, sig = null, dernierOCR = -9;
+  const publier = x => { x.i = segments.length; ajouter([x]); };
+  const fermer = t => {
+    if (!cour) return;
+    cour.e = Math.max(t, cour.s + 0.5);
+    if (prec && cour.s - prec.e < 1.2 && proche(prec.text, cour.text)) {
+      prec.e = cour.e;
+      if (cour.conf > prec.conf) { prec.text = cour.text; prec.conf = cour.conf; }
+    } else { if (prec) publier(prec); prec = cour; }
+    cour = null;
+  };
+  for (let t = 0; t < D; t += PAS) {
+    await allerA(t);
+    const { m, cov } = masque();
+    if (cov < 0.004) { fermer(t); sig = null; }
+    else if (!sig || ecart(m, sig) > 0.25 || (!cour && t - dernierOCR > 3)) {
+      const r = await lire(tess);
+      dernierOCR = t; sig = m;
+      if (r.conf < 40 || norm(r.text).length < 2) fermer(t);
+      else if (cour && proche(cour.text, r.text)) { if (r.conf > cour.conf) { cour.text = r.text; cour.conf = r.conf; } }
+      else { fermer(t); cour = { s: t, text: r.text, conf: r.conf }; }
+    }
+    avancer(Math.min(D, t + PAS));
+  }
+  fermer(D);
+  if (prec) publier(prec);
+  await tess.terminate();
+  if (!segments.length) return false;
+  if (!besoinTrad) { finir(); return true; }
+  etat.textContent = `${segments.length} sous-titres ${nomLangue}s lus. Ils passent en traduction au fur et à mesure.`;
+  brancherWorker(N);
+  worker.postMessage({ mode: 'texte', textes: segments.map(x => x.text), srcN, tgtW: tgtOpt.dataset.w, N });
+  return true;
+}
+
+// ---------- Lancement ----------
+let tDebut = 0;
+function finir() {
+  arreter(''); etat.textContent = '';
+  eEtape.textContent = 'Terminé ✅'; ePct.textContent = '100 %'; prog.style.width = '100%';
+  eDetail.textContent = `${segments.length} sous-titres`;
+  eReste.textContent = 'fait en ' + duree((performance.now() - tDebut) / 1000);
+}
+function brancherWorker(Ndepart) {
+  if (!worker) {
+    const code = $('travail').textContent;
+    worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
+    worker.onerror = e => arreter('Erreur de chargement : ' + (e.message || 'vérifie ta connexion'));
+  }
+  let N = Ndepart || 3;
+  worker.onmessage = ({ data: d }) => {
+    if (d.t === 'etape') {
+      N = d.N || N;
+      if (d.duree != null) {
+        etape(d.n, d.m, N);
+        Object.assign(S, { mode: 'trad', unite: d.unite, duree: d.duree, reel: 0, affiche: 0, t0: performance.now(), tReel: performance.now(), rythme: 0 });
+        requestAnimationFrame(animer);
+      } else { etape(d.n, d.m, N); S.mode = null; }
+    }
+    else if (d.t === 'dl') surTelechargement(d);
+    else if (d.t === 'moteur') etat.textContent = d.gpu ? '⚡ Carte graphique activée : traitement accéléré.' : '';
+    else if (d.t === 'info') etat.textContent = d.m;
+    else if (d.t === 'pos') avancer(d.sec);
+    else if (d.t === 'segs') { ajouter(d.segs); avancer(d.sec); if (segments.length && N === 3) etat.textContent = 'Tu peux déjà regarder le début pendant que la suite se traduit.'; else if (segments.length) etat.textContent = "Texte original affiché, il sera remplacé par la traduction à l'étape 4."; }
+    else if (d.t === 'trad') {
+      for (const it of d.items) {
+        const x = segments[it.i];
+        if (!x) continue;
+        x.text = it.text;
+        if (x.cue) x.cue.text = it.text;
+        if (x.el) x.el.textContent = it.text;
+      }
+      avancer(d.fait);
+    }
+    else if (d.t === 'fin') finir();
+    else if (d.t === 'err') arreter('Erreur : ' + d.m);
+  };
+}
+function nouvellePiste(tgtOpt) {
+  segments = []; liste.innerHTML = '';
   if (piste) piste.mode = 'disabled';
-  const tgtOpt = $('tgt').selectedOptions[0], qOpt = $('qual').selectedOptions[0];
   piste = video.addTextTrack('subtitles', tgtOpt.textContent, tgtOpt.dataset.w || $('src').value);
   piste.mode = 'showing';
+}
+
+go.addEventListener('click', async () => {
+  if (!fichierChoisi) return;
+  go.disabled = true; $('srt').disabled = true; etat.textContent = '';
+  const tgtOpt = $('tgt').selectedOptions[0], qOpt = $('qual').selectedOptions[0];
+  nouvellePiste(tgtOpt);
   navigator.wakeLock?.request('screen').then(v => { verrou = v; }).catch(() => {});
-  const tDebut = performance.now();
+  tDebut = performance.now();
+  let note = '';
+  if ($('stx').checked) {
+    try { if (await modeSousTitres(tgtOpt)) return; note = "Pas de sous-titres lisibles à l'image : je passe à l'écoute de l'audio."; }
+    catch (e) { note = "Lecture des sous-titres impossible (" + (e?.message || e) + ") : je passe à l'écoute de l'audio."; }
+    S.mode = null;
+    nouvellePiste(tgtOpt);
+  }
+  etat.textContent = note;
   etape(1, 'Extraction du son');
   let audio, minuteur = null;
   try {
@@ -387,49 +647,9 @@ go.addEventListener('click', async () => {
   }
   clearInterval(minuteur);
   if (!audio.length) { arreter("Cette vidéo n'a pas de son."); return; }
-  etat.textContent = '';
+  etat.textContent = note;
   prog.classList.remove('attente');
-  if (!worker) {
-    const code = $('travail').textContent;
-    worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
-    worker.onerror = e => arreter('Erreur de chargement : ' + (e.message || 'vérifie ta connexion'));
-  }
-  let N = 3;
-  const demarrerSuivi = d => {
-    etape(d.n, d.m, N);
-    Object.assign(S, { mode: 'trad', unite: d.unite, duree: d.duree, reel: 0, affiche: 0, t0: performance.now(), tReel: performance.now(), rythme: 0 });
-    requestAnimationFrame(animer);
-  };
-  worker.onmessage = ({ data: d }) => {
-    if (d.t === 'etape') {
-      N = d.N || N;
-      if (d.duree != null) demarrerSuivi(d);
-      else { etape(d.n, d.m, N); S.mode = null; }
-    }
-    else if (d.t === 'dl') surTelechargement(d);
-    else if (d.t === 'moteur') etat.textContent = d.gpu ? '⚡ Carte graphique activée : traitement accéléré.' : '';
-    else if (d.t === 'info') etat.textContent = d.m;
-    else if (d.t === 'pos') avancer(d.sec);
-    else if (d.t === 'segs') { ajouter(d.segs); avancer(d.sec); if (segments.length && N === 3) etat.textContent = 'Tu peux déjà regarder le début pendant que la suite se traduit.'; else if (segments.length) etat.textContent = "Texte original affiché, il sera remplacé par la traduction à l'étape 4."; }
-    else if (d.t === 'trad') {
-      for (const it of d.items) {
-        const x = segments[it.i];
-        if (!x) continue;
-        x.text = it.text;
-        if (x.cue) x.cue.text = it.text;
-        if (x.el) x.el.textContent = it.text;
-      }
-      avancer(d.fait);
-      etat.textContent = 'Les sous-titres passent en traduction au fur et à mesure.';
-    }
-    else if (d.t === 'fin') {
-      arreter(''); etat.textContent = '';
-      eEtape.textContent = 'Terminé ✅'; ePct.textContent = '100 %'; prog.style.width = '100%';
-      eDetail.textContent = `${segments.length} sous-titres`;
-      eReste.textContent = 'fait en ' + duree((performance.now() - tDebut) / 1000);
-    }
-    else if (d.t === 'err') arreter('Erreur : ' + d.m);
-  };
+  brancherWorker(3);
   worker.postMessage({ audio, q: qOpt.value, src: $('src').value, tgt: $('tgt').value, tgtW: tgtOpt.dataset.w }, [audio.buffer]);
 });
 
