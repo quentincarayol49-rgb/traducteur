@@ -56,9 +56,10 @@ small{color:var(--mute);display:block;margin-top:14px}
   <div><label for="src">Langue parlée</label><select id="src"></select></div>
   <div><label for="tgt">Sous-titres en</label><select id="tgt"></select></div>
   <div><label for="qual">Qualité</label><select id="qual">
-    <option value="onnx-community/whisper-tiny" data-o="41e6">Rapide · 40 Mo</option>
-    <option value="onnx-community/whisper-base" data-o="78e6" selected>Normale · 80 Mo</option>
-    <option value="onnx-community/whisper-small" data-o="250e6">Précise · 250 Mo</option>
+    <option value="tiny">Rapide · ~150 Mo</option>
+    <option value="base" selected>Normale · ~250 Mo</option>
+    <option value="small">Précise · ~1,2 Go</option>
+    <option value="turbo">Max · ~1,7 Go</option>
   </select></div>
 </div>
 <button class="go" id="go" disabled>Traduire la vidéo</button>
@@ -74,43 +75,97 @@ small{color:var(--mute);display:block;margin-top:14px}
   <button id="srt" disabled>Télécharger .srt</button>
 </div>
 <div id="liste"></div>
-<small>La 1re fois, les IA se téléchargent (garde le Wi-Fi). Ensuite elles restent sur ton téléphone. Laisse l'écran allumé pendant le traitement.</small>
+<small>La 1re fois, les IA se téléchargent (garde le Wi-Fi). Ensuite elles restent sur ton téléphone. Laisse l'écran allumé pendant le traitement. Précise et Max : meilleure écoute et traduction directe sans passer par l'anglais, mais plus lourdes (téléphone récent conseillé).</small>
 </main>
 
 <script type="text/worker" id="travail">
 import { pipeline, env, WhisperTextStreamer } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
 env.allowLocalModels = false;
-let asr = null, asrNom = '', mt = null, mtNom = '';
+const NLLB = { en:'eng_Latn', fr:'fra_Latn', es:'spa_Latn', de:'deu_Latn', it:'ita_Latn', pt:'por_Latn', ar:'arb_Arab', ja:'jpn_Jpan', ko:'kor_Hang', zh:'zho_Hans', ru:'rus_Cyrl', tr:'tur_Latn', nl:'nld_Latn', pl:'pol_Latn', hi:'hin_Deva', uk:'ukr_Cyrl' };
+const ASR = {
+  tiny:  { id: 'onnx-community/whisper-tiny',  lourd: false, cpu: 41e6,  gpu: 90e6 },
+  base:  { id: 'onnx-community/whisper-base',  lourd: false, cpu: 78e6,  gpu: 170e6 },
+  small: { id: 'onnx-community/whisper-small', lourd: true,  cpu: 250e6, gpu: 420e6 },
+  turbo: { id: 'onnx-community/whisper-large-v3-turbo', lourd: true, cpu: 760e6, gpu: 565e6 },
+};
+let gpu = null, asr = null, asrCle = '', moteur = 'wasm', mt = null, mtCle = '';
 const dl = (quoi, estim) => p => {
   if (p.status === 'progress_total') postMessage({ t: 'dl', quoi, loaded: p.loaded, total: Math.max(p.total || 0, estim) });
 };
+async function detecterGPU() {
+  if (gpu) return gpu;
+  gpu = { ok: false, f16: false };
+  try { const a = await navigator.gpu?.requestAdapter(); if (a) gpu = { ok: true, f16: a.features.has('shader-f16') }; } catch (e) {}
+  return gpu;
+}
+function dtypes(q, surGPU) {
+  if (q === 'turbo') {
+    const t = surGPU && gpu.f16 ? 'q4f16' : 'q4';
+    return { encoder_model: t, decoder_model_merged: t };
+  }
+  if (surGPU) return { encoder_model: gpu.f16 ? 'fp16' : 'fp32', decoder_model_merged: 'q4' };
+  return 'q8';
+}
+async function liberer() {
+  try { await asr?.dispose(); } catch (e) {}
+  try { await mt?.dispose(); } catch (e) {}
+  asr = null; asrCle = ''; mt = null; mtCle = '';
+}
+async function chargerASR(q, forcerCPU) {
+  await detecterGPU();
+  const surGPU = gpu.ok && !forcerCPU;
+  const cle = q + (surGPU ? ':gpu' : ':cpu');
+  if (asrCle === cle) return;
+  await liberer();
+  const conf = ASR[q];
+  if (surGPU) {
+    try {
+      asr = await pipeline('automatic-speech-recognition', conf.id, { device: 'webgpu', dtype: dtypes(q, true), progress_callback: dl('IA voix', conf.gpu) });
+      moteur = 'webgpu'; asrCle = cle; postMessage({ t: 'moteur', gpu: true }); return;
+    } catch (e) { postMessage({ t: 'info', m: 'Carte graphique non utilisable ici, passage en mode normal.' }); }
+  }
+  asr = await pipeline('automatic-speech-recognition', conf.id, { device: 'wasm', dtype: dtypes(q, false), progress_callback: dl('IA voix', conf.cpu) });
+  moteur = 'wasm'; asrCle = q + ':cpu'; postMessage({ t: 'moteur', gpu: false });
+}
+const parasite = /amara\.org|sous-titr(age|es) (réalisés|par)|subtitles by/i;
+
 self.onmessage = async ({ data }) => {
-  const { audio, modele, estimVoix, src, tgt, tgtW } = data;
+  const { audio, q, src, tgt, tgtW } = data;
   try {
+    const lourd = ASR[q].lourd;
     const memeLangue = tgt === 'orig' || tgtW === src;
-    const task = (memeLangue || src === 'en') ? 'transcribe' : 'translate';
-    const besoinMT = !memeLangue && tgt !== 'en';
-    if (asrNom !== modele) {
-      postMessage({ t: 'etape', n: 2, m: "Téléchargement de l'IA qui écoute" });
-      asr = await pipeline('automatic-speech-recognition', modele, { dtype: 'q8', device: 'wasm', progress_callback: dl('IA voix', estimVoix) });
-      asrNom = modele;
-    }
-    if (besoinMT && mtNom !== tgt) {
-      postMessage({ t: 'etape', n: 2, m: "Téléchargement de l'IA qui traduit" });
+    // Léger : Whisper traduit vers l'anglais, puis opus-mt anglais -> cible
+    // Lourd : Whisper transcrit dans la langue d'origine, puis NLLB traduit directement
+    const task = (lourd || memeLangue || src === 'en') ? 'transcribe' : 'translate';
+    const besoinOpus = !lourd && !memeLangue && tgt !== 'en';
+    const besoinNLLB = lourd && !memeLangue;
+    const N = besoinNLLB ? 4 : 3;
+    postMessage({ t: 'etape', n: 2, N, m: "Téléchargement de l'IA qui écoute" });
+    await chargerASR(q, false);
+    if (besoinOpus && mtCle !== 'opus-' + tgt) {
+      postMessage({ t: 'etape', n: 2, N, m: "Téléchargement de l'IA qui traduit" });
       mt = await pipeline('translation', 'Xenova/opus-mt-en-' + tgt, { dtype: 'q8', device: 'wasm', progress_callback: dl('IA traduction', 75e6) });
-      mtNom = tgt;
+      mtCle = 'opus-' + tgt;
     }
     const SR = 16000, FEN = SR * 30, total = audio.length;
-    postMessage({ t: 'etape', n: 3, m: 'Écoute et traduction', duree: total / SR });
-    let off = 0;
+    postMessage({ t: 'etape', n: 3, N, m: besoinNLLB ? 'Écoute (texte original)' : 'Écoute et traduction', duree: total / SR, unite: 'video' });
+    const tous = [];
+    let off = 0, dernierTexte = '';
     while (off < total) {
       const fin = Math.min(off + FEN, total);
       const base = off / SR;
-      const streamer = new WhisperTextStreamer(asr.tokenizer, {
-        skip_prompt: true,
-        on_chunk_end: t => postMessage({ t: 'pos', sec: base + t }),
+      const ecouter = () => asr(audio.subarray(off, fin), {
+        language: src, task, return_timestamps: true,
+        streamer: new WhisperTextStreamer(asr.tokenizer, { skip_prompt: true, on_chunk_end: t => postMessage({ t: 'pos', sec: base + t }) }),
       });
-      const out = await asr(audio.subarray(off, fin), { language: src, task, return_timestamps: true, streamer });
+      let out;
+      try { out = await ecouter(); }
+      catch (e) {
+        if (moteur !== 'webgpu') throw e;
+        postMessage({ t: 'info', m: 'La carte graphique a calé, je continue en mode normal (plus lent).' });
+        await chargerASR(q, true);
+        out = await ecouter();
+      }
       let chunks = (out.chunks || []).filter(c => c.text.trim());
       let suivant = fin;
       const dernier = chunks[chunks.length - 1];
@@ -118,17 +173,35 @@ self.onmessage = async ({ data }) => {
         const reprise = off + Math.round(dernier.timestamp[0] * SR);
         if (reprise - off > SR * 5) { suivant = reprise; chunks = chunks.slice(0, -1); }
       }
-      const segs = chunks.map(c => {
+      const segs = [];
+      for (const c of chunks) {
+        const text = c.text.trim();
+        if (parasite.test(text) || text === dernierTexte) continue;
+        dernierTexte = text;
         const s = c.timestamp[0] ?? 0;
         const e = c.timestamp[1] ?? Math.min(s + 4, (fin - off) / SR);
-        return { s: base + s, e: base + e, text: c.text.trim() };
-      });
-      if (besoinMT && segs.length) {
+        segs.push({ i: tous.length + segs.length, s: base + s, e: base + e, text });
+      }
+      if (besoinOpus && segs.length) {
         const r = await mt(segs.map(x => x.text));
         segs.forEach((x, j) => { x.text = r[j]?.translation_text || x.text; });
       }
+      tous.push(...segs);
       off = suivant;
       postMessage({ t: 'segs', segs, sec: off / SR });
+    }
+    if (besoinNLLB && tous.length) {
+      await liberer();
+      postMessage({ t: 'etape', n: 4, N, m: "Téléchargement de l'IA qui traduit" });
+      mt = await pipeline('translation', 'Xenova/nllb-200-distilled-600M', { dtype: 'q8', device: 'wasm', progress_callback: dl('IA traduction', 895e6) });
+      mtCle = 'nllb';
+      postMessage({ t: 'etape', n: 4, N, m: 'Traduction directe', duree: tous.length, unite: 'phrases' });
+      for (let i = 0; i < tous.length; i += 4) {
+        const lot = tous.slice(i, i + 4);
+        const r = await mt(lot.map(x => x.text), { src_lang: NLLB[src], tgt_lang: NLLB[tgtW] });
+        postMessage({ t: 'trad', items: lot.map((x, j) => ({ i: x.i, text: r[j]?.translation_text || x.text })), fait: i + lot.length });
+      }
+      await liberer();
     }
     postMessage({ t: 'fin' });
   } catch (e) {
@@ -147,7 +220,7 @@ $('src').innerHTML = SOURCES.map(([c, n]) => `<option value="${c}">${n}</option>
 $('tgt').innerHTML = CIBLES.map(([c, w, n]) => `<option value="${c}" data-w="${w}">${n}</option>`).join('');
 try {
   const r = JSON.parse(localStorage.getItem('lt-reglages') || '{}');
-  for (const k of ['src', 'tgt', 'qual']) if (r[k]) $(k).value = r[k];
+  for (const k of ['src', 'tgt', 'qual']) if (r[k] && [...$(k).options].some(o => o.value === r[k])) $(k).value = r[k];
 } catch (e) {}
 const sauver = () => { try { localStorage.setItem('lt-reglages', JSON.stringify({ src: $('src').value, tgt: $('tgt').value, qual: $('qual').value })); } catch (e) {} };
 for (const k of ['src', 'tgt', 'qual']) $(k).addEventListener('change', sauver);
@@ -206,10 +279,10 @@ async function decoder(f, suivreLecture, debutDecodage) {
 function ajouter(segs) {
   for (const x of segs) {
     segments.push(x);
-    try { piste.addCue(new VTTCue(x.s, Math.max(x.e, x.s + 0.5), x.text)); } catch (e) {}
+    try { x.cue = new VTTCue(x.s, Math.max(x.e, x.s + 0.5), x.text); piste.addCue(x.cue); } catch (e) {}
     const d = document.createElement('div');
     const sp = document.createElement('span'); sp.textContent = hms(x.s);
-    const tx = document.createElement('p'); tx.style.margin = 0; tx.textContent = x.text;
+    const tx = document.createElement('p'); tx.style.margin = 0; tx.textContent = x.text; x.el = tx;
     d.append(sp, tx);
     d.dataset.s = x.s; d.dataset.e = x.e;
     d.addEventListener('click', () => { video.currentTime = x.s; video.play(); });
@@ -234,7 +307,7 @@ const S = { mode: null };
 const duree = s => { s = Math.max(0, Math.round(s)); return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + String(s % 60).padStart(2, '0') + ' s'; };
 const mo = b => (b / 1e6).toFixed(1).replace('.', ',');
 const pctTxt = f => (Math.min(f, 1) * 100).toFixed(1).replace('.', ',') + ' %';
-function etape(n, txt) { suivi.hidden = false; eEtape.textContent = `Étape ${n}/3 · ${txt}`; ePct.textContent = ''; eDetail.textContent = ''; eReste.textContent = ''; prog.classList.remove('attente'); prog.style.width = '0'; }
+function etape(n, txt, N) { suivi.hidden = false; eEtape.textContent = `Étape ${n}/${N || 3} · ${txt}`; ePct.textContent = ''; eDetail.textContent = ''; eReste.textContent = ''; prog.classList.remove('attente'); prog.style.width = '0'; }
 
 function surTelechargement(d) {
   const now = performance.now();
@@ -257,12 +330,12 @@ function animer() {
   const now = performance.now();
   const rythme = S.rythme || 1.5;
   let est = S.reel + (now - S.tReel) / 1000 / rythme;
-  est = Math.min(est, S.reel + 8, S.duree);
+  est = Math.min(est, S.reel + (S.unite === 'phrases' ? 1 : 8), S.duree);
   S.affiche = Math.max(S.affiche, est);
   const f = S.affiche / S.duree;
   prog.style.width = f * 100 + '%';
   ePct.textContent = pctTxt(f);
-  eDetail.textContent = `${hms(S.affiche)} / ${hms(S.duree)} de vidéo traités`;
+  eDetail.textContent = S.unite === 'phrases' ? `${Math.floor(S.affiche)} / ${S.duree} phrases traduites` : `${hms(S.affiche)} / ${hms(S.duree)} de vidéo écoutés`;
   eReste.textContent = S.rythme ? 'reste ~' + duree((S.duree - S.affiche) * S.rythme) : 'calcul du temps restant…';
   requestAnimationFrame(animer);
 }
@@ -321,16 +394,34 @@ go.addEventListener('click', async () => {
     worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
     worker.onerror = e => arreter('Erreur de chargement : ' + (e.message || 'vérifie ta connexion'));
   }
+  let N = 3;
+  const demarrerSuivi = d => {
+    etape(d.n, d.m, N);
+    Object.assign(S, { mode: 'trad', unite: d.unite, duree: d.duree, reel: 0, affiche: 0, t0: performance.now(), tReel: performance.now(), rythme: 0 });
+    requestAnimationFrame(animer);
+  };
   worker.onmessage = ({ data: d }) => {
-    if (d.t === 'etape' && d.n === 2) { etape(2, d.m); S.mode = null; }
-    else if (d.t === 'dl') surTelechargement(d);
-    else if (d.t === 'etape' && d.n === 3) {
-      etape(3, d.m);
-      Object.assign(S, { mode: 'trad', duree: d.duree, reel: 0, affiche: 0, t0: performance.now(), tReel: performance.now(), rythme: 0 });
-      requestAnimationFrame(animer);
+    if (d.t === 'etape') {
+      N = d.N || N;
+      if (d.duree != null) demarrerSuivi(d);
+      else { etape(d.n, d.m, N); S.mode = null; }
     }
+    else if (d.t === 'dl') surTelechargement(d);
+    else if (d.t === 'moteur') etat.textContent = d.gpu ? '⚡ Carte graphique activée : traitement accéléré.' : '';
+    else if (d.t === 'info') etat.textContent = d.m;
     else if (d.t === 'pos') avancer(d.sec);
-    else if (d.t === 'segs') { ajouter(d.segs); avancer(d.sec); if (segments.length) etat.textContent = 'Tu peux déjà regarder le début pendant que la suite se traduit.'; }
+    else if (d.t === 'segs') { ajouter(d.segs); avancer(d.sec); if (segments.length && N === 3) etat.textContent = 'Tu peux déjà regarder le début pendant que la suite se traduit.'; else if (segments.length) etat.textContent = "Texte original affiché, il sera remplacé par la traduction à l'étape 4."; }
+    else if (d.t === 'trad') {
+      for (const it of d.items) {
+        const x = segments[it.i];
+        if (!x) continue;
+        x.text = it.text;
+        if (x.cue) x.cue.text = it.text;
+        if (x.el) x.el.textContent = it.text;
+      }
+      avancer(d.fait);
+      etat.textContent = 'Les sous-titres passent en traduction au fur et à mesure.';
+    }
     else if (d.t === 'fin') {
       arreter(''); etat.textContent = '';
       eEtape.textContent = 'Terminé ✅'; ePct.textContent = '100 %'; prog.style.width = '100%';
@@ -339,7 +430,7 @@ go.addEventListener('click', async () => {
     }
     else if (d.t === 'err') arreter('Erreur : ' + d.m);
   };
-  worker.postMessage({ audio, modele: qOpt.value, estimVoix: +qOpt.dataset.o, src: $('src').value, tgt: $('tgt').value, tgtW: tgtOpt.dataset.w }, [audio.buffer]);
+  worker.postMessage({ audio, q: qOpt.value, src: $('src').value, tgt: $('tgt').value, tgtW: tgtOpt.dataset.w }, [audio.buffer]);
 });
 
 $('srt').addEventListener('click', () => {
