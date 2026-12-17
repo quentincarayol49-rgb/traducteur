@@ -130,9 +130,39 @@ async function chargerASR(q, forcerCPU) {
   asr = await pipeline('automatic-speech-recognition', conf.id, { device: 'wasm', dtype: dtypes(q, false), progress_callback: dl('IA voix', conf.cpu) });
   moteur = 'wasm'; asrCle = q + ':cpu'; postMessage({ t: 'moteur', gpu: false });
 }
+// Traduction en continu (sous-titres lus à l'image)
+let file = [], enCours = false, finDemandee = false, pret = null, tradSrc = '', tradTgt = '', faits = 0;
+async function pomper() {
+  if (enCours) return;
+  enCours = true;
+  try {
+    await pret;
+    while (file.length) {
+      const lot = file.splice(0, 4);
+      const r = await mt(lot.map(x => x.text), { src_lang: tradSrc, tgt_lang: tradTgt });
+      faits += lot.length;
+      postMessage({ t: 'trad', items: lot.map((x, j) => ({ i: x.i, text: r[j]?.translation_text || x.text })), fait: faits });
+    }
+  } catch (e) { postMessage({ t: 'err', m: String(e?.message || e) }); }
+  enCours = false;
+  if (finDemandee && !file.length) { finDemandee = false; await liberer(); postMessage({ t: 'fin' }); }
+  else if (file.length) pomper();
+}
 const parasite = /amara\.org|sous-titr(age|es) (réalisés|par)|subtitles by/i;
 
 self.onmessage = async ({ data }) => {
+  if (data.mode === 'flux-debut') {
+    await liberer();
+    file = []; faits = 0; finDemandee = false;
+    tradSrc = data.srcN; tradTgt = NLLB[data.tgtW];
+    pret = pipeline('translation', 'Xenova/nllb-200-distilled-600M', { dtype: 'q8', device: 'wasm', progress_callback: p => {
+      if (p.status === 'progress_total') postMessage({ t: 'dlFond', loaded: p.loaded, total: Math.max(p.total || 0, 895e6) });
+    } }).then(m => { mt = m; mtCle = 'nllb'; postMessage({ t: 'pret' }); });
+    pret.catch(e => postMessage({ t: 'err', m: String(e?.message || e) }));
+    return;
+  }
+  if (data.mode === 'flux-phrases') { file.push(...data.items); pomper(); return; }
+  if (data.mode === 'flux-fin') { finDemandee = true; pomper(); return; }
   const { audio, q, src, tgt, tgtW } = data;
   try {
     if (data.mode === 'texte') {
@@ -382,7 +412,7 @@ const LANGUES_TXT = {
 const ECRITURES = [['eng', 'eng', 'latine'], ['rus', 'rus', 'cyrillique'], ['jpn', 'jpn', 'japonaise'], ['chi_sim', 'cmn', 'chinoise'], ['kor', 'kor', 'coréenne'], ['ara', 'arb', 'arabe']];
 const LATIN = ['eng', 'fra', 'spa', 'deu', 'ita', 'por', 'nld', 'pol', 'tur', 'ron', 'ind', 'vie'], CYRIL = ['rus', 'ukr'];
 const W2N = { fr: 'fra_Latn', en: 'eng_Latn', es: 'spa_Latn', de: 'deu_Latn', it: 'ita_Latn', nl: 'nld_Latn', ru: 'rus_Cyrl', ar: 'arb_Arab', zh: 'zho_Hans', ja: 'jpn_Jpan' };
-const ZONE = 0.34;
+const ZONE = 0.34, SEUIL = 0.0012;
 const scan = document.createElement('video');
 scan.muted = true; scan.playsInline = true; scan.preload = 'auto';
 const petit = document.createElement('canvas'), pctx = petit.getContext('2d', { willReadFrequently: true });
@@ -433,7 +463,7 @@ function masqueTexte(d, w, hh, rayon) {
 }
 function masque() {
   const vw = scan.videoWidth, vh = scan.videoHeight, hz = Math.round(vh * ZONE);
-  petit.width = 160; petit.height = Math.max(20, Math.round(160 * hz / vw));
+  petit.width = 320; petit.height = Math.max(40, Math.round(320 * hz / vw));
   pctx.drawImage(scan, 0, vh - hz, vw, hz, 0, 0, petit.width, petit.height);
   const m = masqueTexte(pctx.getImageData(0, 0, petit.width, petit.height).data, petit.width, petit.height, 1);
   let n = 0;
@@ -474,7 +504,7 @@ async function modeSousTitres(tgtOpt) {
   for (let k = 0; k < 12; k++) {
     await allerA(D * (0.05 + 0.9 * k / 11));
     const cv = masque().cov;
-    if (cv > 0.004) ech.push({ t: scan.currentTime, cv });
+    if (cv > SEUIL) ech.push({ t: scan.currentTime, cv });
     prog.style.width = (k + 1) / 12 * 100 + '%'; ePct.textContent = pctTxt((k + 1) / 12);
     eDetail.textContent = `Image ${k + 1} / 12 analysée`;
   }
@@ -516,13 +546,18 @@ async function modeSousTitres(tgtOpt) {
   const besoinTrad = tgtOpt.value !== 'orig' && tgtN !== srcN;
   const N = besoinTrad ? 4 : 3;
   etat.textContent = `Sous-titres détectés : ${nomLangue}.`;
+  nbTraduits = 0;
+  if (besoinTrad) { brancherWorker(N); worker.postMessage({ mode: 'flux-debut', srcN, tgtW: tgtOpt.dataset.w }); }
 
   etape(3, 'Lecture des sous-titres', N);
   Object.assign(S, { mode: 'trad', unite: 'image', duree: D, reel: 0, affiche: 0, t0: performance.now(), tReel: performance.now(), rythme: 0 });
   requestAnimationFrame(animer);
   const PAS = 0.5;
   let cour = null, prec = null, sig = null, dernierOCR = -9;
-  const publier = x => { x.i = segments.length; ajouter([x]); };
+  const publier = x => {
+    x.i = segments.length; ajouter([x]);
+    if (besoinTrad) worker.postMessage({ mode: 'flux-phrases', items: [{ i: x.i, text: x.text }] });
+  };
   const fermer = t => {
     if (!cour) return;
     cour.e = Math.max(t, cour.s + 0.5);
@@ -535,7 +570,7 @@ async function modeSousTitres(tgtOpt) {
   for (let t = 0; t < D; t += PAS) {
     await allerA(t);
     const { m, cov } = masque();
-    if (cov < 0.004) { fermer(t); sig = null; }
+    if (cov < SEUIL) { fermer(t); sig = null; }
     else if (!sig || ecart(m, sig) > 0.25 || (!cour && t - dernierOCR > 3)) {
       const r = await lire(tess);
       dernierOCR = t; sig = m;
@@ -550,14 +585,15 @@ async function modeSousTitres(tgtOpt) {
   await tess.terminate();
   if (!segments.length) return false;
   if (!besoinTrad) { finir(); return true; }
-  etat.textContent = `${segments.length} sous-titres ${nomLangue}s lus. Ils passent en traduction au fur et à mesure.`;
-  brancherWorker(N);
-  worker.postMessage({ mode: 'texte', textes: segments.map(x => x.text), srcN, tgtW: tgtOpt.dataset.w, N });
+  etape(4, 'Traduction des dernières phrases', 4);
+  Object.assign(S, { mode: 'trad', unite: 'phrases', duree: segments.length, reel: nbTraduits, affiche: nbTraduits, t0: performance.now(), tReel: performance.now(), rythme: 0 });
+  requestAnimationFrame(animer);
+  worker.postMessage({ mode: 'flux-fin' });
   return true;
 }
 
 // ---------- Lancement ----------
-let tDebut = 0;
+let tDebut = 0, nbTraduits = 0;
 function finir() {
   arreter(''); etat.textContent = '';
   eEtape.textContent = 'Terminé ✅'; ePct.textContent = '100 %'; prog.style.width = '100%';
@@ -593,8 +629,11 @@ function brancherWorker(Ndepart) {
         if (x.cue) x.cue.text = it.text;
         if (x.el) x.el.textContent = it.text;
       }
-      avancer(d.fait);
+      nbTraduits = d.fait;
+      if (S.unite === 'phrases') avancer(d.fait);
     }
+    else if (d.t === 'dlFond') etat.textContent = `IA de traduction : ${mo(d.loaded)} / ${mo(d.total)} Mo (1re fois seulement). Les traductions arrivent juste après.`;
+    else if (d.t === 'pret') etat.textContent = 'Traduction en direct activée : tu peux lancer la vidéo, les sous-titres passent en français au fur et à mesure.';
     else if (d.t === 'fin') finir();
     else if (d.t === 'err') arreter('Erreur : ' + d.m);
   };
