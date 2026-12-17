@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lecteur traducteur</title>
+<meta name="theme-color" content="#101418">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#101418;--card:#1a2027;--ink:#eef2f5;--mute:#93a1ad;--acc:#ffb020;--line:#2a323b}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:16px}
+h1{font:700 30px/1.1 "Space Grotesk",sans-serif;margin:8px 0 4px}
+h1 b{color:var(--acc)}
+p.sub{color:var(--mute);margin:0 0 16px;font-size:15px}
+video{width:100%;max-height:60vh;background:#000;border-radius:12px;display:block}
+video::cue{background:rgba(0,0,0,.75);color:#fff;font-size:18px}
+.vide{aspect-ratio:16/9;border:2px dashed var(--line);border-radius:12px;display:grid;place-items:center;color:var(--mute);text-align:center;padding:16px;cursor:pointer}
+.reg{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:14px 0}
+label{font-size:13px;color:var(--mute);display:block}
+select,button{width:100%;min-height:46px;font:600 16px Inter,sans-serif;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:0 10px;margin-top:4px}
+button{cursor:pointer}
+button.go{background:var(--acc);color:#1a1200;border:0;font-size:17px}
+button:disabled{opacity:.45}
+button:focus-visible,select:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.bar{height:12px;background:var(--card);border-radius:6px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;width:0;background:var(--acc)}
+.ligne{display:flex;justify-content:space-between;gap:10px;margin-top:12px;font-size:15px;flex-wrap:wrap}
+.ligne.fine{margin-top:6px;font-size:13px;color:var(--mute);font-variant-numeric:tabular-nums}
+#pct{color:var(--acc);font-variant-numeric:tabular-nums}
+.bar i.attente{width:30%!important;animation:va 1.2s ease-in-out infinite alternate}
+@keyframes va{from{margin-left:0}to{margin-left:70%}}
+#etat{color:var(--mute);font-size:14px;min-height:22px;margin-top:6px}
+.act{display:flex;gap:10px;margin:12px 0}
+.act button{flex:1}
+#liste{background:var(--card);border-radius:12px;max-height:45vh;overflow-y:auto}
+#liste div{display:flex;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+#liste div.on{background:#2b2516}
+#liste span{color:var(--acc);font:600 13px Inter;flex:none;padding-top:2px;width:44px}
+small{color:var(--mute);display:block;margin-top:14px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>Lecteur <b>traducteur</b></h1>
+<p class="sub">Choisis une vidéo, elle est sous-titrée et traduite directement sur ton téléphone. Gratuit, sans limite.</p>
+
+<input type="file" id="fichier" accept="video/*,audio/*" hidden>
+<div class="vide" id="vide">📂 Appuie ici pour choisir une vidéo</div>
+<video id="video" controls playsinline hidden></video>
+
+<div class="reg">
+  <div><label for="src">Langue parlée</label><select id="src"></select></div>
+  <div><label for="tgt">Sous-titres en</label><select id="tgt"></select></div>
+  <div><label for="qual">Qualité</label><select id="qual">
+    <option value="onnx-community/whisper-tiny" data-o="41e6">Rapide · 40 Mo</option>
+    <option value="onnx-community/whisper-base" data-o="78e6" selected>Normale · 80 Mo</option>
+    <option value="onnx-community/whisper-small" data-o="250e6">Précise · 250 Mo</option>
+  </select></div>
+</div>
+<button class="go" id="go" disabled>Traduire la vidéo</button>
+<div id="suivi" hidden>
+  <div class="ligne"><b id="etape"></b><b id="pct"></b></div>
+  <div class="bar"><i id="prog"></i></div>
+  <div class="ligne fine"><span id="detail"></span><span id="reste"></span></div>
+</div>
+<div id="etat"></div>
+
+<div class="act">
+  <button id="autre">Autre vidéo</button>
+  <button id="srt" disabled>Télécharger .srt</button>
+</div>
+<div id="liste"></div>
+<small>La 1re fois, les IA se téléchargent (garde le Wi-Fi). Ensuite elles restent sur ton téléphone. Laisse l'écran allumé pendant le traitement.</small>
+</main>
+
+<script type="text/worker" id="travail">
+import { pipeline, env, WhisperTextStreamer } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+env.allowLocalModels = false;
+let asr = null, asrNom = '', mt = null, mtNom = '';
+const dl = (quoi, estim) => p => {
+  if (p.status === 'progress_total') postMessage({ t: 'dl', quoi, loaded: p.loaded, total: Math.max(p.total || 0, estim) });
+};
+self.onmessage = async ({ data }) => {
+  const { audio, modele, estimVoix, src, tgt, tgtW } = data;
+  try {
+    const memeLangue = tgt === 'orig' || tgtW === src;
+    const task = (memeLangue || src === 'en') ? 'transcribe' : 'translate';
+    const besoinMT = !memeLangue && tgt !== 'en';
+    if (asrNom !== modele) {
+      postMessage({ t: 'etape', n: 2, m: "Téléchargement de l'IA qui écoute" });
+      asr = await pipeline('automatic-speech-recognition', modele, { dtype: 'q8', device: 'wasm', progress_callback: dl('IA voix', estimVoix) });
+      asrNom = modele;
+    }
+    if (besoinMT && mtNom !== tgt) {
+      postMessage({ t: 'etape', n: 2, m: "Téléchargement de l'IA qui traduit" });
+      mt = await pipeline('translation', 'Xenova/opus-mt-en-' + tgt, { dtype: 'q8', device: 'wasm', progress_callback: dl('IA traduction', 75e6) });
+      mtNom = tgt;
+    }
+    const SR = 16000, FEN = SR * 30, total = audio.length;
+    postMessage({ t: 'etape', n: 3, m: 'Écoute et traduction', duree: total / SR });
+    let off = 0;
+    while (off < total) {
+      const fin = Math.min(off + FEN, total);
+      const base = off / SR;
+      const streamer = new WhisperTextStreamer(asr.tokenizer, {
+        skip_prompt: true,
+        on_chunk_end: t => postMessage({ t: 'pos', sec: base + t }),
+      });
+      const out = await asr(audio.subarray(off, fin), { language: src, task, return_timestamps: true, streamer });
+      let chunks = (out.chunks || []).filter(c => c.text.trim());
+      let suivant = fin;
+      const dernier = chunks[chunks.length - 1];
+      if (fin < total && chunks.length > 1 && dernier.timestamp[1] == null) {
+        const reprise = off + Math.round(dernier.timestamp[0] * SR);
+        if (reprise - off > SR * 5) { suivant = reprise; chunks = chunks.slice(0, -1); }
+      }
+      const segs = chunks.map(c => {
+        const s = c.timestamp[0] ?? 0;
+        const e = c.timestamp[1] ?? Math.min(s + 4, (fin - off) / SR);
+        return { s: base + s, e: base + e, text: c.text.trim() };
+      });
+      if (besoinMT && segs.length) {
+        const r = await mt(segs.map(x => x.text));
+        segs.forEach((x, j) => { x.text = r[j]?.translation_text || x.text; });
+      }
+      off = suivant;
+      postMessage({ t: 'segs', segs, sec: off / SR });
+    }
+    postMessage({ t: 'fin' });
+  } catch (e) {
+    postMessage({ t: 'err', m: String(e?.message || e) });
+  }
+};
+</script>
+
+<script>
+{
+const SOURCES = [['en','Anglais'],['fr','Français'],['es','Espagnol'],['de','Allemand'],['it','Italien'],['pt','Portugais'],['ar','Arabe'],['ja','Japonais'],['ko','Coréen'],['zh','Chinois'],['ru','Russe'],['tr','Turc'],['nl','Néerlandais'],['pl','Polonais'],['hi','Hindi'],['uk','Ukrainien']];
+const CIBLES = [['fr','fr','Français'],['en','en','Anglais'],['es','es','Espagnol'],['de','de','Allemand'],['it','it','Italien'],['nl','nl','Néerlandais'],['ru','ru','Russe'],['ar','ar','Arabe'],['zh','zh','Chinois'],['jap','ja','Japonais'],['orig','','Langue d\'origine (juste sous-titrer)']];
+const $ = id => document.getElementById(id);
+const fichier = $('fichier'), video = $('video'), vide = $('vide'), go = $('go'), etat = $('etat'), prog = $('prog'), liste = $('liste');
+$('src').innerHTML = SOURCES.map(([c, n]) => `<option value="${c}">${n}</option>`).join('');
+$('tgt').innerHTML = CIBLES.map(([c, w, n]) => `<option value="${c}" data-w="${w}">${n}</option>`).join('');
+try {
+  const r = JSON.parse(localStorage.getItem('lt-reglages') || '{}');
+  for (const k of ['src', 'tgt', 'qual']) if (r[k]) $(k).value = r[k];
+} catch (e) {}
+const sauver = () => { try { localStorage.setItem('lt-reglages', JSON.stringify({ src: $('src').value, tgt: $('tgt').value, qual: $('qual').value })); } catch (e) {} };
+for (const k of ['src', 'tgt', 'qual']) $(k).addEventListener('change', sauver);
+
+let fichierChoisi = null, piste = null, segments = [], worker = null, verrou = null;
+
+const choisir = () => fichier.click();
+vide.addEventListener('click', choisir);
+$('autre').addEventListener('click', choisir);
+fichier.addEventListener('change', () => {
+  const f = fichier.files[0];
+  if (!f) return;
+  fichierChoisi = f;
+  if (video.src) URL.revokeObjectURL(video.src);
+  video.src = URL.createObjectURL(f);
+  video.hidden = false; vide.hidden = true;
+  if (piste) piste.mode = 'disabled';
+  piste = null; segments = []; liste.innerHTML = '';
+  $('srt').disabled = true; go.disabled = false;
+  prog.style.width = '0'; suivi.hidden = true; S.mode = null; etat.textContent = f.name;
+});
+
+const hms = t => { const m = Math.floor(t / 60), s = Math.floor(t % 60); return m + ':' + String(s).padStart(2, '0'); };
+const srtT = t => { const ms = Math.round(t * 1000), h = Math.floor(ms / 3600000), m = Math.floor(ms % 3600000 / 60000), s = Math.floor(ms % 60000 / 1000); return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')},${String(ms % 1000).padStart(3,'0')}`; };
+
+function lireFichier(f, prog) {
+  return new Promise((ok, ko) => {
+    const r = new FileReader();
+    r.onprogress = e => prog(e.loaded, f.size);
+    r.onload = () => ok(r.result);
+    r.onerror = () => ko(r.error || new Error('lecture'));
+    r.readAsArrayBuffer(f);
+  });
+}
+async function decoder(f, suivreLecture, debutDecodage) {
+  const buf = await lireFichier(f, suivreLecture);
+  debutDecodage();
+  const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const ctx = new OAC(1, 16000, 16000);
+  const son = await new Promise((ok, ko) => {
+    const p = ctx.decodeAudioData(buf, ok, ko);
+    if (p && p.then) p.then(ok, ko);
+  });
+  if (son.sampleRate === 16000) {
+    const n = son.numberOfChannels, out = new Float32Array(son.length);
+    for (let c = 0; c < n; c++) { const d = son.getChannelData(c); for (let i = 0; i < d.length; i++) out[i] += d[i] / n; }
+    return out;
+  }
+  const off = new OAC(1, Math.ceil(son.duration * 16000), 16000);
+  const src = off.createBufferSource();
+  src.buffer = son; src.connect(off.destination); src.start();
+  const r = await off.startRendering();
+  return new Float32Array(r.getChannelData(0));
+}
+
+function ajouter(segs) {
+  for (const x of segs) {
+    segments.push(x);
+    try { piste.addCue(new VTTCue(x.s, Math.max(x.e, x.s + 0.5), x.text)); } catch (e) {}
+    const d = document.createElement('div');
+    const sp = document.createElement('span'); sp.textContent = hms(x.s);
+    const tx = document.createElement('p'); tx.style.margin = 0; tx.textContent = x.text;
+    d.append(sp, tx);
+    d.dataset.s = x.s; d.dataset.e = x.e;
+    d.addEventListener('click', () => { video.currentTime = x.s; video.play(); });
+    liste.append(d);
+  }
+}
+
+video.addEventListener('timeupdate', () => {
+  const t = video.currentTime;
+  for (const d of liste.children) {
+    const on = t >= +d.dataset.s && t < +d.dataset.e;
+    if (on && !d.classList.contains('on')) d.scrollIntoView({ block: 'nearest' });
+    d.classList.toggle('on', on);
+  }
+});
+
+function libererEcran() { if (verrou) { verrou.release().catch(() => {}); verrou = null; } }
+
+// ---------- Suivi en temps réel ----------
+const suivi = $('suivi'), eEtape = $('etape'), ePct = $('pct'), eDetail = $('detail'), eReste = $('reste');
+const S = { mode: null };
+const duree = s => { s = Math.max(0, Math.round(s)); return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + String(s % 60).padStart(2, '0') + ' s'; };
+const mo = b => (b / 1e6).toFixed(1).replace('.', ',');
+const pctTxt = f => (Math.min(f, 1) * 100).toFixed(1).replace('.', ',') + ' %';
+function etape(n, txt) { suivi.hidden = false; eEtape.textContent = `Étape ${n}/3 · ${txt}`; ePct.textContent = ''; eDetail.textContent = ''; eReste.textContent = ''; prog.classList.remove('attente'); prog.style.width = '0'; }
+
+function surTelechargement(d) {
+  const now = performance.now();
+  if (S.mode !== 'dl' || S.quoi !== d.quoi) { Object.assign(S, { mode: 'dl', quoi: d.quoi, tPrec: now, oPrec: d.loaded, vitesse: 0 }); }
+  const dt = (now - S.tPrec) / 1000;
+  if (dt >= 0.25) {
+    const v = (d.loaded - S.oPrec) / dt;
+    S.vitesse = S.vitesse ? S.vitesse * 0.7 + v * 0.3 : v;
+    S.tPrec = now; S.oPrec = d.loaded;
+  }
+  const f = d.loaded / d.total;
+  prog.style.width = Math.min(f, 1) * 100 + '%';
+  ePct.textContent = pctTxt(f);
+  eDetail.textContent = `${d.quoi} : ${mo(d.loaded)} / ${mo(d.total)} Mo` + (S.vitesse ? ` · ${mo(S.vitesse)} Mo/s` : '');
+  eReste.textContent = S.vitesse > 0 ? 'reste ~' + duree((d.total - d.loaded) / S.vitesse) : '';
+}
+
+function animer() {
+  if (S.mode !== 'trad') return;
+  const now = performance.now();
+  const rythme = S.rythme || 1.5;
+  let est = S.reel + (now - S.tReel) / 1000 / rythme;
+  est = Math.min(est, S.reel + 8, S.duree);
+  S.affiche = Math.max(S.affiche, est);
+  const f = S.affiche / S.duree;
+  prog.style.width = f * 100 + '%';
+  ePct.textContent = pctTxt(f);
+  eDetail.textContent = `${hms(S.affiche)} / ${hms(S.duree)} de vidéo traités`;
+  eReste.textContent = S.rythme ? 'reste ~' + duree((S.duree - S.affiche) * S.rythme) : 'calcul du temps restant…';
+  requestAnimationFrame(animer);
+}
+function avancer(sec) {
+  if (S.mode !== 'trad' || sec <= S.reel) return;
+  const now = performance.now();
+  S.reel = sec; S.tReel = now;
+  S.rythme = (now - S.t0) / 1000 / sec;
+}
+
+function arreter(msg) {
+  S.mode = null; go.disabled = false; $('srt').disabled = !segments.length; libererEcran();
+  if (msg) { etat.textContent = msg; eEtape.textContent = 'Arrêté ❌'; prog.classList.remove('attente'); eReste.textContent = ''; }
+}
+
+go.addEventListener('click', async () => {
+  if (!fichierChoisi) return;
+  go.disabled = true; $('srt').disabled = true;
+  segments = []; liste.innerHTML = ''; etat.textContent = '';
+  if (piste) piste.mode = 'disabled';
+  const tgtOpt = $('tgt').selectedOptions[0], qOpt = $('qual').selectedOptions[0];
+  piste = video.addTextTrack('subtitles', tgtOpt.textContent, tgtOpt.dataset.w || $('src').value);
+  piste.mode = 'showing';
+  navigator.wakeLock?.request('screen').then(v => { verrou = v; }).catch(() => {});
+  const tDebut = performance.now();
+  etape(1, 'Extraction du son');
+  let audio, minuteur = null;
+  try {
+    audio = await decoder(fichierChoisi,
+      (lu, total) => {
+        const f = total ? lu / total : 0;
+        prog.style.width = f * 100 + '%'; ePct.textContent = pctTxt(f);
+        eDetail.textContent = `Lecture du fichier : ${mo(lu)} / ${mo(total)} Mo`;
+      },
+      () => {
+        prog.classList.add('attente'); ePct.textContent = '';
+        const t0 = performance.now();
+        const tic = () => {
+          const s = (performance.now() - t0) / 1000;
+          eDetail.textContent = `Décodage du son… ${duree(s)}`;
+          if (s > 60) etat.textContent = "C'est long : la vidéo est peut-être trop lourde pour la mémoire du téléphone. Essaie une vidéo plus courte.";
+        };
+        tic(); minuteur = setInterval(tic, 500);
+      });
+  } catch (e) {
+    clearInterval(minuteur);
+    arreter("Impossible de lire le son de cette vidéo : format pas supporté par ton navigateur, ou vidéo sans son.");
+    return;
+  }
+  clearInterval(minuteur);
+  if (!audio.length) { arreter("Cette vidéo n'a pas de son."); return; }
+  etat.textContent = '';
+  prog.classList.remove('attente');
+  if (!worker) {
+    const code = $('travail').textContent;
+    worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })), { type: 'module' });
+    worker.onerror = e => arreter('Erreur de chargement : ' + (e.message || 'vérifie ta connexion'));
+  }
+  worker.onmessage = ({ data: d }) => {
+    if (d.t === 'etape' && d.n === 2) { etape(2, d.m); S.mode = null; }
+    else if (d.t === 'dl') surTelechargement(d);
+    else if (d.t === 'etape' && d.n === 3) {
+      etape(3, d.m);
+      Object.assign(S, { mode: 'trad', duree: d.duree, reel: 0, affiche: 0, t0: performance.now(), tReel: performance.now(), rythme: 0 });
+      requestAnimationFrame(animer);
+    }
+    else if (d.t === 'pos') avancer(d.sec);
+    else if (d.t === 'segs') { ajouter(d.segs); avancer(d.sec); if (segments.length) etat.textContent = 'Tu peux déjà regarder le début pendant que la suite se traduit.'; }
+    else if (d.t === 'fin') {
+      arreter(''); etat.textContent = '';
+      eEtape.textContent = 'Terminé ✅'; ePct.textContent = '100 %'; prog.style.width = '100%';
+      eDetail.textContent = `${segments.length} sous-titres`;
+      eReste.textContent = 'fait en ' + duree((performance.now() - tDebut) / 1000);
+    }
+    else if (d.t === 'err') arreter('Erreur : ' + d.m);
+  };
+  worker.postMessage({ audio, modele: qOpt.value, estimVoix: +qOpt.dataset.o, src: $('src').value, tgt: $('tgt').value, tgtW: tgtOpt.dataset.w }, [audio.buffer]);
+});
+
+$('srt').addEventListener('click', () => {
+  const txt = segments.map((x, i) => `${i + 1}\n${srtT(x.s)} --> ${srtT(x.e)}\n${x.text}\n`).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([txt], { type: 'text/plain' }));
+  a.download = (fichierChoisi?.name || 'video').replace(/\.[^.]+$/, '') + '.srt';
+  document.body.append(a); a.click(); a.remove();
+});
+}
+</script>
+</body>
+</html>
